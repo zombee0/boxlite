@@ -403,6 +403,15 @@ Several bindings materialize defaults before calling Rust. These counters
 cannot distinguish explicit defaults from identical implicit values.
 Repeated mounts of the same kind increment a single counter per create.
 
+## Test isolation
+
+Make test and coverage targets export `BOXLITE_TELEMETRY=off`. CLI fixtures
+that clear the environment restore this opt-out. Rust library unit tests
+compile out normal producers and use explicit temporary writers. Telemetry
+integration tests run their clients with isolated user directories and
+loopback receivers. When running other tests directly, set
+`BOXLITE_TELEMETRY=off` in the test environment.
+
 ## Measuring the cost of recording
 
 Run `make test:telemetry:latency` on an idle host. The release test waits
