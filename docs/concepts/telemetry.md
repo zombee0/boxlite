@@ -13,16 +13,25 @@ network exit at upload time. A backfill retains its original operation dates.
 
 ## Choose the scope
 
-Set `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` before starting the process
-to disable reporting, including retries. Neither the CLI nor an SDK can
-override these variables by enabling reporting.
+One OS user shares a [telemetry directory](#user-state), UUID, schedule and pending data across
+the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings.
+Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
-`BOXLITE_TELEMETRY_INTERVAL` overrides the `interval` setting. Use
-whole hours from `1h` to `24h`. Invalid values fall back to `24h`.
+```text
+CLI preferences ──► config.json ──► client ──► collector ──► uploader
+                       │                         ▲              ▲
+                       └─────────────────────────┴──────────────┘
+```
 
-The CLI writes a shared user preference and updates the selected home.
-Disabling clears unconfirmed usage. These commands work offline,
-even when another process holds the runtime lock.
+Reporting requires all three controls to allow it.
+
+| Control | How to disable | Scope |
+| --- | --- | --- |
+| Environment | `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` | Processes inheriting the variable |
+| User | `boxlite telemetry disable` | All clients sharing this user directory |
+| SDK | The process switch below | Existing and future runtimes in this process |
+
+The commands work offline without opening a runtime, reading runtime configuration or taking the runtime lock.
 
 ```sh
 boxlite telemetry status
@@ -30,16 +39,27 @@ boxlite telemetry disable
 boxlite telemetry enable
 ```
 
-`status` shows the reporting interval and whether reporting is enabled. If an
-environment variable disables reporting, it names that variable. Otherwise it
-also shows the home and effective receiver URL. See [Usage protocol v1](#usage-protocol-v1)
-for example requests.
+`status` prints the effective state, any disable reason, the user directory, receiver URL and source, and interval.
+`disable` clears unconfirmed data and keeps the user UUID. `enable` changes only the saved user preference.
+Neither command saves environment overrides.
 
-If `telemetry.json` is missing, the home allows reporting. An unreadable or
-invalid file pauses reporting. The sender checks configuration again before transfer.
+The CLI updates `config.json` atomically. Missing fields and a missing file use the defaults below.
+An unreadable or malformed configuration pauses reporting, and `status` returns an error.
+Use only these three fields.
+
+```json
+{
+  "enabled": true,
+  "endpoint": "https://telemetry.boxlite.ai/v1/sdk-usage",
+  "interval": "24h"
+}
+```
+
+`BOXLITE_TELEMETRY_INTERVAL` overrides `interval`. Use whole hours from `1h` to `24h`.
+An invalid environment interval falls back to `24h`. An invalid saved interval pauses reporting.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
-local runtimes, including the default runtime used by `SimpleBox`.
+runtimes, including the default runtime used by `SimpleBox`.
 
 | SDK | Disable | Enable |
 | --- | --- | --- |
@@ -49,7 +69,7 @@ local runtimes, including the default runtime used by `SimpleBox`.
 | Rust | `boxlite::set_telemetry_enabled(false)` | `boxlite::set_telemetry_enabled(true)` |
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
-Both settings must allow reporting. The SDK switch defaults to enabled when the process starts
+The SDK switch defaults to enabled when the process starts
 and never writes a preference. The process switch stops new collection and launches. A detached sender
 already running can finish its request. Re-enabling can resume previously queued events that are still
 valid. Activities during the pause are skipped.
@@ -61,7 +81,7 @@ The CLI, local and remote SDKs use the first configured destination in this orde
 | Priority | Source | Scope |
 | --- | --- | --- |
 | 1 | `BOXLITE_TELEMETRY_URL` | Processes with this environment variable |
-| 2 | `endpoint` in `<home>/telemetry.json` | All processes using that BoxLite home |
+| 2 | `endpoint` in the user telemetry directory’s `config.json` | All clients sharing that directory |
 | 3 | `https://telemetry.boxlite.ai/v1/sdk-usage` | Default when both overrides are absent |
 
 The client checks reporting settings before recording and sending. To change the receiver for
@@ -74,7 +94,7 @@ boxlite telemetry status
 
 The output includes `Endpoint: https://reports.example.org/v1/sdk-usage (BOXLITE_TELEMETRY_URL)`.
 
-For a persistent setting, edit `telemetry.json` in the home printed by `boxlite telemetry status`.
+For a persistent setting, edit `config.json` in the directory printed by `boxlite telemetry status`.
 
 ```json
 {
@@ -98,8 +118,8 @@ export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/sdk-usage
 boxlite telemetry status
 ```
 
-Run `unset BOXLITE_TELEMETRY_URL` to use the home setting in new runtimes. Remove the
-`endpoint` field to restore the default receiver for the home.
+Run `unset BOXLITE_TELEMETRY_URL` to use the saved user setting. Remove the
+`endpoint` field to restore the default receiver for the user.
 
 An endpoint alone leaves reporting enabled by default. `enable` and `disable` preserve the saved
 URL. Both reporting switches still apply. `BOXLITE_REST_URL` only selects a REST server.
@@ -299,7 +319,10 @@ clients with the same user state, destination and interval. The socket
 lives inside the private user directory. Clients lock the open directory
 briefly to elect one process to bind the socket. A separate `writers.lock`
 lets a preference change pause local writes independently of startup.
-The BoxLite home path stays local and lets the collector recheck settings.
+The collector and uploader independently resolve the user directory and recheck its settings.
+The producer uses the local resource directory or remote URL and routing prefix to distinguish
+equal Box IDs. Only a digest-derived reference enters the collector message. The collector
+applies the user salt before writing the journal.
 
 The collector drains complete records even after clients exit. It uses
 the caller's UTC timestamp, updates mmap counters, appends JSONL and

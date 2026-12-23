@@ -106,17 +106,6 @@ struct Request<'a> {
     payload: Payload<'a>,
 }
 
-pub(crate) fn allowed(home: &Path) -> io::Result<Option<config::Settings>> {
-    if config::disabled_by_environment().is_some() || !*crate::telemetry::PROCESS.borrow() {
-        return Ok(None);
-    }
-    let settings = config::settings(home)?;
-    if settings.enabled == Some(false) {
-        return Ok(None);
-    }
-    Ok(Some(settings))
-}
-
 async fn sender_lock(path: &Path) -> io::Result<std::fs::File> {
     let sender = state::open_private(path)?;
     let start = std::time::Instant::now();
@@ -132,7 +121,6 @@ async fn sender_lock(path: &Path) -> io::Result<std::fs::File> {
 }
 
 struct Sender<'a> {
-    home: &'a Path,
     root: &'a Path,
     endpoint: &'a str,
     id: Uuid,
@@ -142,7 +130,7 @@ struct Sender<'a> {
 impl Sender<'_> {
     fn checked_state(&self) -> io::Result<State> {
         let state = State::acquire(self.root)?;
-        if allowed(self.home)?.is_none_or(|s| s.endpoint.as_str() != self.endpoint)
+        if config::allowed(self.root)?.is_none_or(|s| s.endpoint.as_str() != self.endpoint)
             || state.identity()? != self.id
         {
             return Err(io::Error::other("telemetry settings changed"));
@@ -220,11 +208,11 @@ impl Sender<'_> {
     }
 }
 
-pub async fn send(home: &Path) -> io::Result<()> {
-    let Some(settings) = allowed(home)? else {
+pub async fn send() -> io::Result<()> {
+    let root = state::directory()?;
+    let Some(settings) = config::allowed(&root)? else {
         return Ok(());
     };
-    let root = state::directory()?;
     if !root.is_dir() {
         return Ok(());
     }
@@ -234,7 +222,7 @@ pub async fn send(home: &Path) -> io::Result<()> {
     let marker_lock = sender_lock(&root.join("marker.lock")).await?;
     let (id, due, day) = {
         let state = State::acquire(&root)?;
-        if allowed(home)?.is_none_or(|s| s.endpoint != settings.endpoint) {
+        if config::allowed(&root)?.is_none_or(|s| s.endpoint != settings.endpoint) {
             return Ok(());
         }
         let guard = state.lock_schedule()?;
@@ -249,7 +237,6 @@ pub async fn send(home: &Path) -> io::Result<()> {
         (state.identity()?, due, now.date_naive())
     };
     let sender = Sender {
-        home,
         root: &root,
         endpoint,
         id,

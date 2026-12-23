@@ -1,127 +1,20 @@
 //! Exercise the packaged sibling helper with short-lived, isolated clients.
 //! All HTTP stays on loopback. No runtime or guest is required.
+#[path = "common/telemetry.rs"]
+mod support;
+
 use boxlite::telemetry::{Sdk, usage::Usage};
 use chrono::Utc;
 use serde_json::Value;
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
+    io::{BufRead, BufReader},
     os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
-
-fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(result) = probe() {
-            return result;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for uploader"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn receive(listener: &TcpListener, status: &str) -> Value {
-    let (mut conn, _) = until(|| listener.accept().ok());
-    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut reader = BufReader::new(&conn);
-    let mut length = None;
-    for line in reader.by_ref().lines() {
-        let line = line.unwrap().to_lowercase();
-        if line.is_empty() {
-            break;
-        }
-        assert!(!line.starts_with("authorization:"));
-        if let Some(n) = line.strip_prefix("content-length: ") {
-            length = Some(n.parse::<usize>().unwrap());
-        }
-    }
-    let mut bytes = vec![0; length.unwrap()];
-    reader.read_exact(&mut bytes).unwrap();
-    write!(
-        conn,
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["v"], 1);
-    assert_eq!(
-        body.as_object().unwrap().len(),
-        3,
-        "expected one payload per POST"
-    );
-    assert!(
-        body.get("active_today").is_some()
-            || ["pending_days", "events"]
-                .iter()
-                .any(|key| body[*key].as_array().is_some_and(|rows| !rows.is_empty()))
-    );
-    body
-}
-
-fn package(source: &Path, destination: &Path) {
-    fs::copy(source, destination).unwrap();
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-fn package_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let client = root.join("client");
-    package(&env::current_exe().unwrap(), &client);
-    package(
-        Path::new(env!("CARGO_BIN_EXE_boxlite-telemetry-upload")),
-        &root.join("boxlite-telemetry-upload"),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let state = if cfg!(target_os = "macos") {
-        root.join("Library/Application Support/BoxLite/telemetry")
-    } else {
-        root.join("boxlite/telemetry")
-    };
-    (tmp, root, listener, state)
-}
-
-fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
-    let mut cmd = Command::new(root.join("client"));
-    cmd.stdout(std::process::Stdio::null());
-    cmd.args(["--exact", test])
-        .env_clear()
-        .env("HOME", root)
-        .env("XDG_STATE_HOME", root)
-        .env("BOXLITE_TELEMETRY_INTERVAL", "1h")
-        .env(
-            "BOXLITE_TELEMETRY_URL",
-            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-        );
-    cmd
-}
-
-fn drain(state: &Path) {
-    until(|| {
-        (!fs::read_dir(state)
-            .ok()?
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("w1-")))
-        .then_some(())
-    });
-}
-
-fn advance_deadline(state: &Path) {
-    drain(state);
-    let path = state.join("schedule.json");
-    let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
-    fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
-}
+use support::{advance_deadline, child, drain, package_client, receive, until};
 
 #[test]
 fn relative_client_finds_its_packaged_uploader() {
@@ -140,7 +33,6 @@ fn relative_client_finds_its_packaged_uploader() {
 #[test]
 fn detached_upload() {
     if let Some(kind) = env::var_os("BOXLITE_TEST_USAGE_CHILD") {
-        let home = PathBuf::from(env::var_os("HOME").unwrap());
         let (sdk, backend) = match kind.to_str().unwrap() {
             "python" => (Sdk::Python, None),
             "cloud" => (Sdk::Python, Some("https://api.boxlite.ai")),
@@ -148,7 +40,7 @@ fn detached_upload() {
             "go" => (Sdk::Go, Some("http://localhost:8080")),
             _ => unreachable!(),
         };
-        let client = Usage::new(&home.join(kind), sdk, backend);
+        let client = Usage::new(sdk, backend);
         client.count(&["execution.start"]);
         return;
     }
@@ -284,7 +176,6 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
         let upload = || {
             advance_deadline(&state);
             Command::new(root.join("boxlite-telemetry-upload"))
-                .arg(root.join("python"))
                 .env_clear()
                 .env("HOME", &root)
                 .env("XDG_STATE_HOME", &root)
@@ -339,12 +230,11 @@ fn client_backend_matrix() {
         (Some("https://api.boxlite.ai"), "cloud"),
     ];
     if let Ok(index) = env::var("BOXLITE_MATRIX_CLIENT") {
-        let home = PathBuf::from(env::var_os("HOME").unwrap());
         let (sdk, _) = CLIENTS[index.parse::<usize>().unwrap()];
         let first: usize = env::var("BOXLITE_MATRIX_FIRST").unwrap().parse().unwrap();
         for offset in 0..BACKENDS.len() {
-            let (url, backend) = BACKENDS[(first + offset) % BACKENDS.len()];
-            Usage::new(&home.join(backend), sdk, url).count(&["box.create"]);
+            let (url, _) = BACKENDS[(first + offset) % BACKENDS.len()];
+            Usage::new(sdk, url).count(&["box.create"]);
         }
         return;
     }
@@ -384,7 +274,6 @@ fn client_backend_matrix() {
         advance_deadline(&state);
         let mut sender = Command::new(root.join("boxlite-telemetry-upload"));
         let mut upload = sender
-            .arg(root.join("local"))
             .env_clear()
             .env("HOME", &root)
             .env("XDG_STATE_HOME", &root)
@@ -464,7 +353,7 @@ fn latency_budget() {
         println!("READY");
         gate.lock_shared().unwrap();
         let start = Instant::now();
-        Usage::new(Path::new(&home), Sdk::Rust, None).count(&["execution.start"]);
+        Usage::new(Sdk::Rust, None).count(&["execution.start"]);
         let elapsed = start.elapsed().as_nanos();
         println!("elapsed={elapsed}");
         return;
@@ -554,7 +443,6 @@ fn latency_budget() {
     let marker = receive(&listener, "204 No Content");
     assert_eq!(marker["active_today"]["sdk"], "python");
     let mut upload = Command::new(root.join("boxlite-telemetry-upload"))
-        .arg(&root)
         .env_clear()
         .env("HOME", &root)
         .env("XDG_STATE_HOME", &root)
@@ -592,7 +480,6 @@ fn retry_freezes_delta_while_short_clients_keep_counting() {
     let upload = |status| {
         advance_deadline(&state);
         let mut sender = Command::new(root.join("boxlite-telemetry-upload"))
-            .arg(root.join("python"))
             .env_clear()
             .env("HOME", &root)
             .env("XDG_STATE_HOME", &root)

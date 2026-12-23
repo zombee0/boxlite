@@ -6,7 +6,6 @@ use super::{
     launcher,
     schedule::Target,
     state::{self, State},
-    upload,
 };
 use crate::telemetry::{config, event::Event};
 use chrono::{DateTime, Utc};
@@ -66,7 +65,7 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
     Ok(UnixStream::from(OwnedFd::from(socket)))
 }
 
-fn open(root: &Path, home: &Path, path: &Path) -> io::Result<UnixStream> {
+fn open(root: &Path, path: &Path) -> io::Result<UnixStream> {
     let guard = State::prepare(root)?;
     if let Ok(stream) = connect(path) {
         return Ok(stream);
@@ -91,7 +90,7 @@ fn open(root: &Path, home: &Path, path: &Path) -> io::Result<UnixStream> {
     let listener = UnixListener::bind(path)?;
     drop(guard);
     let stream = connect(path)?;
-    if let Err(e) = launcher::start(home, Some(listener)) {
+    if let Err(e) = launcher::start(Some(listener)) {
         let _ = fs::remove_file(path);
         return Err(e);
     }
@@ -100,13 +99,12 @@ fn open(root: &Path, home: &Path, path: &Path) -> io::Result<UnixStream> {
 
 impl Origin {
     pub(super) fn enqueue(&self, settings: &config::Settings, record: &Record) -> io::Result<()> {
-        let root = self.root()?;
-        let path = address(&root, settings);
+        let path = address(&self.root, settings);
         let client = Client {
             context: &self.context,
             target: &self.target,
         };
-        let mut line = serde_json::to_vec(&(&self.home, client, record))?;
+        let mut line = serde_json::to_vec(&(client, record))?;
         line.push(b'\n');
         if line.len() > MAX_LINE {
             return Err(io::Error::other("oversized telemetry record"));
@@ -121,7 +119,7 @@ impl Origin {
                     .as_ref()
                     .is_none_or(|c| c.path != path || c.pid != pid)
                 {
-                    let stream = open(&root, &self.home, &path)?;
+                    let stream = open(&self.root, &path)?;
                     *channel = Some(Channel { pid, path, stream });
                 }
                 let stream = &mut channel.as_mut().unwrap().stream;
@@ -138,6 +136,7 @@ impl Origin {
 }
 
 async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Result<()> {
+    let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let mut origin = None;
@@ -150,26 +149,22 @@ async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Resul
         if !line.ends_with(b"\n") {
             return Ok(());
         }
-        let (home, client, record): (PathBuf, Client<Context, Option<Target>>, Record) =
-            serde_json::from_slice(&line)?;
+        let (client, record): (Client<Context, Target>, Record) = serde_json::from_slice(&line)?;
         let context = client.context;
-        let target = client.target.unwrap_or_else(Target::current);
-        if !home.is_absolute() {
-            continue;
-        }
-        let Some(settings) = upload::allowed(&home)? else {
+        let target = client.target;
+        let Ok(Some(settings)) = config::allowed(root) else {
             continue;
         };
-        if address(&state::directory()?, &settings) != path {
+        if address(root, &settings) != path {
             continue;
         }
         if origin
             .as_ref()
-            .is_some_and(|o: &Origin| o.home != home || o.context != context || o.target != target)
+            .is_some_and(|o: &Origin| o.context != context || o.target != target)
         {
             origin = None;
         }
-        let client = origin.get_or_insert_with(|| Origin::writer(home, context, target));
+        let client = origin.get_or_insert_with(|| Origin::writer(root.into(), context, target));
         if client.persist(&settings, &record).is_err() {
             tracing::debug!("could not persist usage");
         }

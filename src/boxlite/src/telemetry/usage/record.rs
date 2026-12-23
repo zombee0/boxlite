@@ -4,18 +4,16 @@ use super::{
     counts, launcher,
     schedule::Due,
     state::{self, State},
-    upload,
 };
 use crate::{
     BoxID,
-    telemetry::{Kind, Trigger, event::Event},
+    telemetry::{Kind, Trigger, config, event::Event},
 };
 use chrono::Utc;
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 pub(super) struct Series {
-    root: PathBuf,
     endpoint: String,
     until: chrono::DateTime<Utc>,
     day: chrono::NaiveDate,
@@ -23,22 +21,13 @@ pub(super) struct Series {
 }
 
 impl Origin {
-    pub(super) fn root(&self) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        return Ok(self.root.clone());
-        #[cfg(not(test))]
-        state::directory()
-    }
-
     pub(super) fn writer(
-        home: PathBuf,
+        root: PathBuf,
         context: counts::Context,
         target: super::schedule::Target,
     ) -> Self {
         Self {
-            #[cfg(test)]
-            root: home.join("test-state"),
-            home,
+            root,
             context,
             target,
             namespace: String::new(),
@@ -47,8 +36,16 @@ impl Origin {
         }
     }
 
+    // A preference change can win the writer lock after the first policy check.
+    fn still_allowed(&self, settings: &config::Settings) -> io::Result<bool> {
+        Ok(config::allowed(&self.root)?.is_some_and(|current| {
+            current.endpoint == settings.endpoint
+                && current.interval_hours == settings.interval_hours
+        }))
+    }
+
     fn submit(&self, record: Record) -> io::Result<Option<u8>> {
-        let Some(settings) = upload::allowed(&self.home)? else {
+        let Some(settings) = config::allowed(&self.root)? else {
             return Ok(None);
         };
         if cfg!(test) || self.enqueue(&settings, &record).is_err() {
@@ -72,8 +69,8 @@ impl Origin {
         let (now, keys) = match record {
             Record::Count(now, keys) => (*now, keys.iter().map(String::as_str).collect::<Vec<_>>()),
             Record::Trace(event) => {
-                let state = State::producer(&self.root()?)?;
-                if super::user_enabled()? == Some(false) {
+                let state = State::producer(&self.root)?;
+                if !self.still_allowed(settings)? {
                     return Ok(());
                 }
                 state.identity()?;
@@ -85,11 +82,10 @@ impl Origin {
             }
         };
         let endpoint = settings.endpoint.as_str();
-        let root = self.root()?;
+        let root = &self.root;
         if !keys.is_empty()
             && let Ok(cache) = self.series.try_lock()
             && let Some(series) = cache.as_ref()
-            && series.root == root
             && series.endpoint == endpoint
             && series.day == now.date_naive()
             && now < series.until
@@ -97,8 +93,8 @@ impl Origin {
         {
             return Ok(());
         }
-        let state = State::producer(&root)?;
-        if super::user_enabled()? == Some(false) {
+        let state = State::producer(root)?;
+        if !self.still_allowed(settings)? {
             return Ok(());
         }
         let page = if keys.is_empty() {
@@ -129,7 +125,6 @@ impl Origin {
         {
             *cached = Some(Series {
                 page,
-                root,
                 endpoint: endpoint.into(),
                 day: now.date_naive(),
                 until: schedule.next.min(now + chrono::Duration::seconds(1)),
@@ -156,7 +151,9 @@ impl Origin {
                 state::replace(&lease, &now.timestamp())?;
                 drop(state);
                 drop(guard);
-                launcher::start(&self.home, None)?;
+                if self.still_allowed(settings)? {
+                    launcher::start(None)?;
+                }
             }
         }
         Ok(())
@@ -245,7 +242,12 @@ impl Usage {
 
     #[cfg(test)]
     pub(crate) fn test(home: &std::path::Path, sdk: crate::telemetry::Sdk) -> Self {
-        Self::origin(home, sdk, None)
+        Self::origin(
+            home.join("test-state"),
+            sdk,
+            None,
+            home.as_os_str().as_encoded_bytes(),
+        )
     }
 }
 
@@ -254,6 +256,35 @@ mod tests {
     use super::*;
     use crate::telemetry::{ENDPOINT, Sdk};
     use futures::StreamExt;
+    #[test]
+    fn telemetry_namespaces_isolate_the_same_id_in_one_user_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let id = crate::BoxIDMint::mint();
+        for scope in ["/private/one", "/private/two", "/private/one"] {
+            let usage = Usage::origin(root.clone(), Sdk::Rust, None, scope.as_bytes());
+            usage.trace(Kind::Create, &id, true, None);
+        }
+        let state = State::acquire(&root).unwrap();
+        let journal = state
+            .day_dir(ENDPOINT, Utc::now().date_naive())
+            .join("active.jsonl");
+        let data = std::fs::read_to_string(journal).unwrap();
+        assert!(!data.contains("/private/"));
+        assert!(!data.contains(id.as_str()));
+        let refs: Vec<_> = data
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["box_ref"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], refs[2]);
+        assert_ne!(refs[0], refs[1]);
+    }
 
     #[tokio::test]
     async fn streamed_download_counts_only_clean_eof_once() {

@@ -55,13 +55,9 @@ fn executable() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn start(
-    home: &Path,
-    listener: Option<std::os::unix::net::UnixListener>,
-) -> io::Result<()> {
+pub(super) fn start(listener: Option<std::os::unix::net::UnixListener>) -> io::Result<()> {
     let program = executable().ok_or_else(|| io::Error::other("no trusted telemetry uploader"))?;
     let mut command = Command::new(program);
-    command.arg(home);
     if listener.is_some() {
         command.arg("--collect");
     }

@@ -1134,7 +1134,7 @@ test\:telemetry\:cli:
 
 PHONY_TARGETS += test\:telemetry\:client
 test\:telemetry\:client:
-	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage
+	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage --test telemetry_runtime
 
 PHONY_TARGETS += test\:telemetry\:latency
 test\:telemetry\:latency:
