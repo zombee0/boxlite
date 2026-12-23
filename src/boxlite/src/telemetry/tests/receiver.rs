@@ -32,8 +32,12 @@ impl Receiver {
         }
         for dest in std::fs::read_dir(root).unwrap() {
             for day in std::fs::read_dir(dest.unwrap().path()).unwrap() {
-                let path = day.unwrap().path().join("active.jsonl");
-                if path.exists() {
+                let active = day.unwrap().path().join("active");
+                if !active.exists() {
+                    continue;
+                }
+                for entry in std::fs::read_dir(active).unwrap() {
+                    let path = entry.unwrap().path();
                     let data = std::fs::read_to_string(path).unwrap();
                     records.extend(
                         data.lines()

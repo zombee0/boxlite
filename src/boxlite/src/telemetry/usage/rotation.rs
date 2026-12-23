@@ -126,10 +126,10 @@ impl State {
             // Freeze one day per upload. A failed upload reopens the exact
             // same segment, even if another process has since added records.
             if batch.journals.is_empty() {
-                let active = dir.join("active.jsonl");
-                let frozen = dir.join("sealed.jsonl");
+                let active = dir.join("active");
+                let frozen = dir.join("sealed");
                 if !frozen.try_exists()? && active.try_exists()? {
-                    let journal = state::open_private(&active)?;
+                    let journal = super::events::journal_lock(&dir)?;
                     journal.lock()?;
                     fs::rename(active, &frozen)?;
                 }
@@ -182,7 +182,7 @@ impl State {
                 dirs.insert(dir.to_path_buf());
             }
             if path.try_exists()? {
-                fs::remove_file(path)?;
+                fs::remove_dir_all(path)?;
             }
         }
         for dir in dirs {

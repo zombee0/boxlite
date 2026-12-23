@@ -15,10 +15,11 @@ pub use config::{Settings, settings};
 pub(crate) use event::{Kind, Trigger};
 pub use http::ENDPOINT;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use usage::Usage;
 
 const USAGE_VERSION: u8 = 1;
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static PROCESS: AtomicBool = AtomicBool::new(true);
 
 /// Enable or disable client usage reporting for this process, including existing
@@ -27,7 +28,7 @@ static PROCESS: AtomicBool = AtomicBool::new(true);
 pub fn set_telemetry_enabled(enabled: bool) {
     PROCESS.store(enabled, Ordering::Relaxed);
     if !enabled {
-        usage::disconnect();
+        GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 }
 

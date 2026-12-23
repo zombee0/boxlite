@@ -20,7 +20,7 @@ fn reserved(dir: &Path, depth: u8) -> io::Result<u64> {
         let mut bytes = (meta.blocks() * 512).max(meta.len());
         if meta.is_dir() && depth > 0 {
             bytes += reserved(&path, depth - 1)?;
-        } else if entry.file_name() == "active.jsonl" {
+        } else if dir.ends_with("active") && path.extension().is_some_and(|e| e == "jsonl") {
             bytes = bytes.next_multiple_of(CHUNK);
         } else if path.extension().is_some_and(|ext| ext == "mmap") {
             // Reserve room for the acknowledgement, pending delta and metadata.
@@ -33,7 +33,7 @@ fn reserved(dir: &Path, depth: u8) -> io::Result<u64> {
 
 impl State {
     fn reserve(&self, bytes: u64, limit: u64) -> io::Result<()> {
-        if reserved(&self.root, 3)?.saturating_add(bytes) > limit {
+        if reserved(&self.root, 4)?.saturating_add(bytes) > limit {
             return self.exhausted();
         }
         Ok(())
@@ -49,11 +49,15 @@ impl State {
         self.reserve(64 * 1024, TOTAL_LIMIT)
     }
 
-    pub fn reserve_append(&self, current: u64, length: u64) -> io::Result<()> {
+    pub fn reserve_append(&self, current: u64, length: u64) -> io::Result<Option<fs::File>> {
         if current.saturating_add(length) > current.next_multiple_of(CHUNK) {
+            // Serialize admission only on chunk boundaries, through the first write.
+            let guard = super::state::open_private(&self.root.join("init.lock"))?;
+            guard.lock()?;
             self.reserve(length.next_multiple_of(CHUNK), TRACE_LIMIT)?;
+            return Ok(Some(guard));
         }
-        Ok(())
+        Ok(None)
     }
 }
 

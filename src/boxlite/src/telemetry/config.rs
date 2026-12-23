@@ -115,6 +115,26 @@ pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {
     Ok(settings.disabled_by.is_none().then_some(settings))
 }
 
+// Only reuse a validated endpoint when no saved settings can affect it.
+// Any file (even a broken link), invalid override, or I/O error takes the full path.
+pub(super) fn unchanged_defaults(root: &Path, endpoint: &str, hours: u8) -> bool {
+    if process_disabled_by().is_some()
+        || !matches!(root.join(FILE).symlink_metadata(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let same_url = match env::var_os(ENV) {
+        Some(raw) => raw == endpoint,
+        None => endpoint == ENDPOINT,
+    };
+    same_url
+        && match env::var_os(INTERVAL) {
+            Some(raw) => raw.to_str().and_then(interval_hours) == Some(hours),
+            None => hours == 24,
+        }
+}
+
 fn resolve(root: &Path, disabled_by: Option<&'static str>) -> io::Result<Settings> {
     let config = load(root)?;
     let saved = config

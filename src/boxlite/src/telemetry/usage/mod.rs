@@ -1,8 +1,5 @@
 //! User-scoped daily usage, independent of the runtime's BoxLite home.
 mod budget;
-mod collector;
-pub use collector::collect;
-pub(super) use collector::disconnect;
 mod counts;
 mod events;
 mod launcher;
@@ -72,6 +69,7 @@ struct Origin {
     context: Context,
     target: schedule::Target,
     namespace: String,
+    series: std::sync::Mutex<Option<record::Series>>,
 }
 
 impl Usage {
@@ -119,6 +117,7 @@ impl Usage {
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
                 namespace: counts::digest(resources),
+                series: Default::default(),
                 root,
                 context,
                 target: schedule::Target::current(),

@@ -14,7 +14,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use support::{advance_deadline, child, drain, package_client, receive, until};
+use support::{advance_deadline, child, package_client, receive, until};
 
 #[test]
 fn relative_client_finds_its_packaged_uploader() {
@@ -117,7 +117,6 @@ fn detached_upload() {
 
     // Stage a real unconfirmed increment as a four-day-old journal.
     assert!(launch("python").status().unwrap().success());
-    drain(&state);
     let old = Utc::now().date_naive() - chrono::Duration::days(4);
     let old_dir = dest.join(old.to_string());
     fs::rename(&today, &old_dir).unwrap();
@@ -151,7 +150,6 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
                 .success()
         );
         let marker = receive(&listener, "204 No Content");
-        drain(&state);
         let dest = fs::read_dir(state.join("pending"))
             .unwrap()
             .next()
@@ -172,7 +170,8 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
             "backend": "local",
             "ci": "no"
         });
-        fs::write(dir.join("active.jsonl"), format!("{trace}\n")).unwrap();
+        fs::create_dir(dir.join("active")).unwrap();
+        fs::write(dir.join("active/0.jsonl"), format!("{trace}\n")).unwrap();
         let upload = || {
             advance_deadline(&state);
             Command::new(root.join("boxlite-telemetry-upload"))
@@ -200,14 +199,14 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
         assert_eq!(counts["installation_id"], marker["installation_id"]);
         assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 1);
         assert_eq!(events["events"][0]["event_id"], trace["event_id"]);
-        assert_eq!(dir.join("sealed.jsonl").exists(), !fail_counts);
+        assert_eq!(dir.join("sealed/0.jsonl").exists(), !fail_counts);
         let mut sender = upload();
         assert_eq!(
             receive(&listener, "204 No Content"),
             if fail_counts { counts } else { events }
         );
         assert!(sender.wait().unwrap().success());
-        assert!(!dir.join("sealed.jsonl").exists());
+        assert!(!dir.join("sealed/0.jsonl").exists());
         assert!(upload().wait().unwrap().success());
         assert!(listener.accept().is_err());
     }
@@ -321,7 +320,6 @@ fn recording_does_not_wait_for_the_uploaders_state_lock() {
             .unwrap()
             .success()
     );
-    drain(&state);
     let recorded = state.join("pending").exists();
     lock.unlock().unwrap();
     assert!(
@@ -402,7 +400,22 @@ fn latency_budget() {
     let mut over = burst("install");
     let first = receive(&listener, "204 No Content");
     assert_eq!(first["active_today"]["sdk"], "rust");
-    drain(&state);
+    // Finish the first uploader's history scan before simulating the next day.
+    // No measured child is running during this barrier.
+    #[cfg(target_os = "linux")]
+    until(|| {
+        let helper = root.join("boxlite-telemetry-upload");
+        if !state.join("sender.lock").exists() {
+            return None;
+        }
+        let running = fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe == helper));
+        (!running).then_some(())
+    });
+    assert!(listener.accept().is_err());
+
     let old = Utc::now().date_naive() - chrono::Duration::days(1);
     let dest = fs::read_dir(state.join("pending"))
         .unwrap()
@@ -421,7 +434,6 @@ fn latency_budget() {
     fs::write(schedule, serde_json::to_vec(&data).unwrap()).unwrap();
     fs::remove_file(state.join("first-Some(Rust)-Local")).unwrap();
     over += burst("next day");
-    drain(&state);
     let next = receive(&listener, "204 No Content");
     assert_eq!(next["installation_id"], first["installation_id"]);
     assert_eq!(next["active_today"]["sdk"], "rust");
@@ -539,12 +551,14 @@ fn overdue_period_survives_daily_reset_without_another_user_action() {
 }
 
 #[test]
-fn connected_idle_client_uploads_when_the_period_expires() {
+fn idle_client_waits_for_next_record_after_deadline() {
     const IDLE: &str = "BOXLITE_IDLE_TEST";
     if let Some(stop) = env::var_os(IDLE) {
         let usage = Usage::new(Sdk::Python, None);
         usage.count(&["execution.start"]);
+        fs::write(Path::new(&stop).with_extension("ready"), []).unwrap();
         until(|| Path::new(&stop).exists().then_some(()));
+        usage.count(&["execution.start"]);
         drop(usage);
         return;
     }
@@ -557,27 +571,44 @@ fn connected_idle_client_uploads_when_the_period_expires() {
             .success()
     );
     receive(&listener, "204 No Content");
-    drain(&state);
     let path = state.join("schedule.json");
     let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let due = Utc::now() + chrono::Duration::seconds(2);
     data["periods"]
         .as_object_mut()
         .unwrap()
         .values_mut()
         .next()
-        .unwrap()["next"] = serde_json::json!(Utc::now() + chrono::Duration::seconds(2));
-    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+        .unwrap()["next"] = serde_json::json!(due);
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
     let stop = root.join("done");
     let mut proc = child(
         &root,
         &listener,
-        "connected_idle_client_uploads_when_the_period_expires",
+        "idle_client_waits_for_next_record_after_deadline",
     )
     .env(IDLE, &stop)
     .spawn()
     .unwrap();
-    let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 2);
+    until(|| stop.with_extension("ready").exists().then_some(()));
+    assert!(Utc::now() < due);
+    let after = due + chrono::Duration::seconds(2);
+    while Utc::now() < after {
+        assert!(proc.try_wait().unwrap().is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(listener.accept().is_err());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        data
+    );
     fs::write(stop, []).unwrap();
     assert!(proc.wait().unwrap().success());
+    let counts = receive(&listener, "204 No Content");
+    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 3);
+    assert!(listener.accept().is_err());
 }

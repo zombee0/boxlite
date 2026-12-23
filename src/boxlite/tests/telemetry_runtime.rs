@@ -108,10 +108,9 @@ fn user_config_controls_existing_and_future_runtimes_and_detached_uploads() {
     assert!(!body.to_string().contains(root.to_str().unwrap()));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn runtimes_do_not_start_individual_timer_threads() {
-    const NAME: &str = "runtimes_do_not_start_individual_timer_threads";
+fn many_runtimes_share_one_daily_marker() {
+    const NAME: &str = "many_runtimes_share_one_daily_marker";
     if env::var_os("BOXLITE_MANY_RUNTIMES").is_some() {
         let runtimes: Vec<_> = (0..32)
             .map(|_| {
@@ -123,17 +122,10 @@ fn runtimes_do_not_start_individual_timer_threads() {
                 runtime
             })
             .collect();
-        let clocks = fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter_map(|t| fs::read_to_string(t.path().join("comm")).ok())
-            .filter(|name| name.trim() == "boxlite-usage-c")
-            .count();
-        assert_eq!(clocks, 0);
         drop(runtimes);
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, _state) = package_client();
     let mut proc = child(&root, &listener, NAME)
         .arg("--nocapture")
         .env("BOXLITE_MANY_RUNTIMES", "1")
@@ -142,13 +134,12 @@ fn runtimes_do_not_start_individual_timer_threads() {
     let marker = receive(&listener, "204 No Content");
     assert!(proc.wait().unwrap().success());
     assert_eq!(marker["active_today"]["backend"], "cloud");
-    support::drain(&state);
     assert!(listener.accept().is_err());
 }
 
 #[test]
-fn process_opt_out_releases_idle_collector_connections() {
-    const NAME: &str = "process_opt_out_releases_idle_collector_connections";
+fn opt_in_invalidates_cached_deadline() {
+    const NAME: &str = "opt_in_invalidates_cached_deadline";
     if let Some(path) = env::var_os("BOXLITE_OPTOUT_CHILD") {
         let root = std::path::Path::new(&path);
         let rt = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
@@ -175,7 +166,6 @@ fn process_opt_out_releases_idle_collector_connections() {
     receive(&listener, "204 No Content");
     fs::write(root.join("disable"), []).unwrap();
     support::until(|| root.join("disabled").exists().then_some(()));
-    support::drain(&state);
     advance_deadline(&state);
     fs::write(root.join("resume"), []).unwrap();
     assert!(proc.wait().unwrap().success());

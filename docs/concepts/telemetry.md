@@ -18,9 +18,9 @@ the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings
 Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
 ```text
-CLI preferences ──► config.json ──► client ──► collector ──► uploader
-                       │                         ▲              ▲
-                       └─────────────────────────┴──────────────┘
+CLI preferences ──► config.json ──► client ──► local user state
+                        │                          │
+                        └────────► uploader ◄──────┘
 ```
 
 Reporting requires all three controls to allow it.
@@ -40,11 +40,13 @@ boxlite telemetry enable
 ```
 
 `status` prints the effective state, any disable reason, the user directory, receiver URL and source, and interval.
+
 `disable` clears unconfirmed data and keeps the user UUID. `enable` changes only the saved user preference.
 Neither command saves environment overrides.
 
 The CLI updates `config.json` atomically. Missing fields and a missing file use the defaults below.
 An unreadable or malformed configuration pauses reporting, and `status` returns an error.
+
 Use only these three fields.
 
 ```json
@@ -56,6 +58,7 @@ Use only these three fields.
 ```
 
 `BOXLITE_TELEMETRY_INTERVAL` overrides `interval`. Use whole hours from `1h` to `24h`.
+
 An invalid environment interval falls back to `24h`. An invalid saved interval pauses reporting.
 
 Each SDK also has a synchronous switch for the current process. It applies to existing and future
@@ -70,10 +73,11 @@ runtimes, including the default runtime used by `SimpleBox`.
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
 The SDK switch defaults to enabled and never writes a preference.
-Disabling it stops collection and disconnects this process from the collector,
-including connections on other threads. Records already handed off can still
-be processed. Other clients can continue to use the shared queue. Re-enabling
-reconnects on the next record and skips activities during the pause.
+Disabling it stops new records and upload launches in this process.
+
+Work already started can finish. Other clients can continue to use the
+shared queue. Re-enabling checks the schedule on the next record and
+skips activities during the pause.
 
 ## Choose the receiver
 
@@ -278,14 +282,26 @@ increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
 snapshots. The next upload covers any increments after each counter was read.
 
-The collector can reuse a mapping for up to one second. Each call checks
-preferences, the receiver, the user state directory, the UTC day and
-whether the mapped file still exists. The periodic deadline also expires
-the cache. Disabling collection unlinks the mapped files.
+Each producer can reuse its counter mapping for up to one second. Each call
+checks the reporting controls, destination and UTC day. Counter writes also
+check the mapping's link count.
+
+The periodic deadline expires the cache.
+Disabling collection from the CLI unlinks pending files.
 
 The trace journal uses a private random seed to derive a stable Box
-reference within a resource namespace. Incomplete JSONL lines are skipped
-during recovery. The client caps each active segment at 16 MiB.
+reference within a resource namespace. Concurrent processes spread
+appends across two JSONL files under `active/`, each capped at 8 MiB.
+
+If one fills, writers try the other. Writers share a lock on the day
+directory and lock one file exclusively while appending. The uploader
+takes the directory lock exclusively to rename `active/` to `sealed/`.
+
+It releases the lock before reading or sending the snapshot. Sampling
+groups each Box across both files and orders its events by timestamp.
+
+New appends go to the next active directory, even during a retry.
+Recovery skips incomplete JSONL lines.
 
 At UTC midnight the next write selects a new series. Pending days remain
 eligible regardless of time offline. Each `delta-*.mmap` file has a random
@@ -314,54 +330,49 @@ pair's activity from these counts.
 
 ### Shared scheduling
 
-Each collector has one timer on its existing event loop. Creating a runtime
-adds no timer thread. A record can trigger an immediate upload. The timer
-handles a due upload while clients stay connected without sending more records.
-It checks the current destination and user preference before starting a sender.
+Each client checks whether an upload is due when recording usage. Clients
+share a persisted deadline and use short leases to avoid redundant launches.
+
+Creating a runtime adds no timer thread. If a deadline passes during idle
+time, delivery waits for the next record, even if the process stays open.
 
 ```text
-SDKs and CLI ── Unix socket ──► Collector ──► mmap counters and JSONL
-                                   │
-                              shared timer ◄──► schedule.json
-                                   │
-                                   └──► Uploader ── HTTP ──► Receiver
+SDKs and CLI ──► mmap counters and JSONL
+      │                       │
+      └─► schedule.json       │
+              │               │
+              └─► Uploader ◄──┘
+                     │
+                     └─► HTTP receiver
 ```
 
 The schedule keeps a deadline per destination digest, separate from daily
 activity. For example, first use at 23:00 UTC sets a 24-hour deadline at
 23:00 the following day. Midnight resets only the daily activity slots.
-An idle timer never creates a new day of activity. If the deadline coincides
-with first use, the sender sends the daily marker first, then includes
+
+If the deadline coincides with first use, the sender sends the daily marker
+first, then includes
 today's increments in the separate data requests.
 
-After the last client disconnects the collector drains the socket and exits.
 The next client checks the persisted deadline and catches up once, even
 after several idle days. The next period starts when the sender claims it.
 Changing the interval recalculates the deadline from the same starting time.
 
 ### What happens before a call returns
 
-Each enabled client checks its reporting settings and writes a bounded
-record to a local Unix socket. One detached collector serves concurrent
-clients with the same user state, destination and interval. The socket
-lives inside the private user directory. Clients lock the open directory
-briefly to elect one process to bind the socket. A separate `writers.lock`
-lets a preference change pause local writes independently of startup.
-The collector and uploader independently resolve the user directory and recheck its settings.
-The producer uses the local resource directory or remote URL and routing prefix to distinguish
-equal Box IDs. Only a digest-derived reference enters the collector message. The collector
-applies the user salt before writing the journal.
+Each enabled client writes to the local user directory on the calling
+thread. Contention and slow storage can affect the call's latency.
 
-The collector drains complete records even after clients exit. It uses
-the caller's UTC timestamp, updates mmap counters, appends JSONL and
-starts the HTTP sender. After the last connection closes it waits briefly
-for new clients, then removes the socket and exits. A successful local
-write does not guarantee persistence if the collector or machine crashes.
+Clients
+derive a namespace from the local resource directory or the remote URL and
+routing prefix. They apply a user-specific salt to the Box reference before
+appending it. These paths and routing values stay local.
 
-If the local connection fails, the client tries to record directly.
-This can take longer on a busy or slow filesystem. These records wait for
-a collector to schedule delivery. The sender syncs
-its claim before HTTP and saves acknowledgements separately.
+The client starts a detached sender when needed and uses a short-lived
+thread to wait for that child. The calling thread does not wait for HTTP.
+
+Local writes are best effort across a crash. The sender syncs its claim
+before HTTP and saves acknowledgements separately.
 
 The sender checks the destination and opt-out again before sending.
 Redirects and automatic HTTP retries are disabled. A timeout, lost
@@ -406,7 +417,9 @@ Repeated mounts of the same kind increment a single counter per create.
 ## Test isolation
 
 Make test and coverage targets export `BOXLITE_TELEMETRY=off`. CLI fixtures
-that clear the environment restore this opt-out. Rust library unit tests
+that clear the environment restore this opt-out.
+
+Rust library unit tests
 compile out normal producers and use explicit temporary writers. Telemetry
 integration tests run their clients with isolated user directories and
 loopback receivers. When running other tests directly, set

@@ -1,4 +1,4 @@
-//! One append-only stream per destination and UTC day. Snapshot selection
+//! One rotatable directory per destination and UTC day. Snapshot selection
 //! operates on complete Box groups, never on individual lifecycle events.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use super::{
 use crate::telemetry::event::Event;
 
 pub(super) const LIMIT: usize = 4 * 1024 * 1024;
+const LANES: u64 = 2;
 const LOCAL_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +26,12 @@ pub(super) struct Trace {
     pub context: Context,
     #[serde(flatten)]
     pub event: Event,
+}
+
+// Mix the process ID so that even regularly spaced PIDs use different lanes.
+pub(super) fn first_lane() -> u64 {
+    let pid = u64::from(std::process::id());
+    (pid ^ (pid >> 2) ^ (pid >> 4)) % LANES
 }
 
 impl State {
@@ -63,41 +70,73 @@ impl State {
             event,
         })?;
         line.push(b'\n');
-        let path = dir.join("active.jsonl");
-        if !dir.try_exists()? {
-            fs::create_dir_all(&dir)?;
+        // Sealing takes the same directory lock exclusively. All lanes move
+        // together, including events for one box produced by different clients.
+        let guard = match journal_lock(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dir)?;
+                journal_lock(&dir)?
+            }
+            other => other?,
+        };
+        guard.lock_shared()?;
+        let active = dir.join("active");
+        // A stable first choice keeps single-process use in one file. Spill
+        // into the next lane only when the current one reaches its size cap.
+        let first = first_lane();
+        for offset in 0..LANES {
+            let lane = (first + offset) % LANES;
+            if self.try_append(&active, lane, &line)? {
+                return Ok(());
+            }
         }
-        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-        for _ in 0..2 {
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            file.lock()?;
-            // A sender may have sealed this inode while we opened it.
-            let meta = file.metadata()?;
-            if !path.symlink_metadata().is_ok_and(|m| m.ino() == meta.ino()) {
-                continue;
-            }
-            let current = meta.len();
-            let mut last = *b"\n";
-            if current > 0 {
-                file.read_exact_at(&mut last, current - 1)?;
-            }
-            if last[0] != b'\n' {
-                line.insert(0, b'\n');
-            }
-            if current + line.len() as u64 > LOCAL_LIMIT {
-                return self.exhausted();
-            }
-            self.reserve_append(current, line.len() as u64)?;
-            return file.write_all(&line);
-        }
-        Err(io::Error::other("journal rotated during append"))
+        self.exhausted()
     }
+
+    fn try_append(&self, active: &Path, lane: u64, line: &[u8]) -> io::Result<bool> {
+        let path = active.join(format!("{lane}.jsonl"));
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = match options.open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !active.try_exists()? {
+                    fs::create_dir_all(active)?;
+                }
+                options.create(true).open(&path)?
+            }
+            other => other?,
+        };
+        file.lock()?;
+        let current = file.metadata()?.len();
+        let mut last = *b"\n";
+        if current > 0 {
+            file.read_exact_at(&mut last, current - 1)?;
+        }
+        let repair = last[0] != b'\n';
+        let length = line.len() as u64 + u64::from(repair);
+        if current.saturating_add(length) > LOCAL_LIMIT / LANES {
+            return Ok(false);
+        }
+        let _reservation = self.reserve_append(current, length)?;
+        if repair {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(line)?;
+        Ok(true)
+    }
+}
+
+pub(super) fn journal_lock(dir: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
 }
 
 pub(super) fn sample(paths: &[std::path::PathBuf], limit: usize) -> io::Result<Vec<Trace>> {
@@ -132,12 +171,18 @@ pub(super) fn sample(paths: &[std::path::PathBuf], limit: usize) -> io::Result<V
 }
 
 fn read_lines(path: &Path) -> io::Result<Vec<Trace>> {
-    let bytes = fs::read(path)?;
     let mut traces = Vec::new();
-    for line in bytes.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
-        match serde_json::from_slice(line) {
-            Ok(trace) => traces.push(trace),
-            Err(_) => tracing::debug!("ignored incomplete telemetry line"),
+    for lane in 0..LANES {
+        let file = path.join(format!("{lane}.jsonl"));
+        let bytes = match fs::read(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for line in bytes.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+            match serde_json::from_slice(line) {
+                Ok(trace) => traces.push(trace),
+                Err(_) => tracing::debug!("ignored incomplete telemetry line"),
+            }
         }
     }
     Ok(traces)
@@ -155,11 +200,16 @@ mod tests {
         let mut event = Event::new(Kind::Create, true, None, Some(Uuid::new_v4()));
         let path = state
             .day_dir("url", event.timestamp.date_naive())
-            .join("active.jsonl");
+            .join("active");
         state.append("url", &ctx, event.clone()).unwrap();
-        let mut line: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut line: serde_json::Value = serde_json::from_slice(
+            &fs::read(path.join(format!("{}.jsonl", first_lane()))).unwrap(),
+        )
+        .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path.join(format!("{}.jsonl", first_lane())))
+            .unwrap();
         for name in ["box.exec", "box.exec.completed"] {
             line["event"] = name.into();
             line["event_id"] = Uuid::new_v4().to_string().into();
@@ -184,13 +234,13 @@ mod tests {
         let event = Event::new(Kind::Start, true, None, Some(id));
         let path = state
             .day_dir("url", event.timestamp.date_naive())
-            .join("active.jsonl");
+            .join("active");
         state.append("url", &ctx, event.clone()).unwrap();
         state
             .append("url", &ctx, Event::new(Kind::Stop, true, None, Some(id)))
             .unwrap();
         assert!(
-            !fs::read_to_string(&path)
+            !fs::read_to_string(path.join(format!("{}.jsonl", first_lane())))
                 .unwrap()
                 .contains("original-box-id")
         );
@@ -229,5 +279,77 @@ mod tests {
         assert_eq!(events.len(), 16 * 32);
         let reference = events[0].event.box_ref;
         assert!(events.iter().all(|item| item.event.box_ref == reference));
+    }
+
+    #[test]
+    fn spill_keeps_one_box_together_and_retry_keeps_the_frozen_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let ctx = Context::new(Sdk::Python, Backend::Local).unwrap();
+        let id = Uuid::new_v4();
+        let event = || Event::new(Kind::Start, true, None, Some(id));
+        let first = event();
+        let day = first.timestamp.date_naive();
+        let active = state.day_dir("one", day).join("active");
+        state.append("one", &ctx, first).unwrap();
+        let full = active.join(format!("{}.jsonl", first_lane()));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&full)
+            .unwrap()
+            .set_len(LOCAL_LIMIT / LANES)
+            .unwrap();
+        state.append("one", &ctx, event()).unwrap();
+        assert_eq!(fs::read_dir(&active).unwrap().count(), 2);
+        let pending = state.pending("one", day).unwrap();
+        let selected = sample(&pending.journals, LIMIT).unwrap();
+        assert_eq!(selected.len(), 2);
+        let bytes = serde_json::to_vec(&selected).unwrap();
+        assert!(
+            sample(&pending.journals, bytes.len() - 1)
+                .unwrap()
+                .is_empty()
+        );
+        let next = event();
+        state.append("one", &ctx, next.clone()).unwrap();
+        let retry = state.pending("one", day).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&sample(&retry.journals, LIMIT).unwrap()).unwrap(),
+            bytes
+        );
+        state.confirm("one", &retry, day).unwrap();
+        let tail = state.pending("one", day).unwrap();
+        let selected = sample(&tail.journals, LIMIT).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].event.event_id, next.event_id);
+        state.confirm("one", &tail, day).unwrap();
+        assert!(!state.day_dir("one", day).exists());
+    }
+
+    #[test]
+    fn full_active_journal_rejects_growth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let ctx = Context::new(Sdk::Node, Backend::SelfHosted).unwrap();
+        let e = Event::new(Kind::Start, true, None, Some(Uuid::new_v4()));
+        let active = state
+            .day_dir("one", e.timestamp.date_naive())
+            .join("active");
+        fs::create_dir_all(&active).unwrap();
+        for lane in 0..LANES {
+            fs::File::create(active.join(format!("{lane}.jsonl")))
+                .unwrap()
+                .set_len(LOCAL_LIMIT / LANES)
+                .unwrap();
+        }
+        assert!(state.append("one", &ctx, e).is_err());
+        assert!(state.root.join("dropped").is_file());
+        assert_eq!(
+            fs::read_dir(active)
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .sum::<u64>(),
+            LOCAL_LIMIT
+        );
     }
 }

@@ -77,29 +77,22 @@ pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
 }
 
 impl State {
-    pub(super) fn prepare(root: &Path) -> io::Result<File> {
-        let open = || {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                .open(root)
-        };
-        let dir = match open() {
+    fn prepare(root: &Path) -> io::Result<()> {
+        let meta = match root.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(root)?;
-                open()?
+                root.symlink_metadata()?
             }
             other => other?,
         };
-        let meta = dir.metadata()?;
         // SAFETY: geteuid has no arguments or memory preconditions.
-        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(dir)
+        Ok(())
     }
 
     pub fn producer(root: &Path) -> io::Result<Self> {
