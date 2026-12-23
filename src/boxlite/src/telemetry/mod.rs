@@ -26,6 +26,9 @@ static PROCESS: AtomicBool = AtomicBool::new(true);
 /// creating a runtime to opt out for the entire process.
 pub fn set_telemetry_enabled(enabled: bool) {
     PROCESS.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        usage::disconnect();
+    }
 }
 
 /// Binding entry point, never inferred from process names or arguments.

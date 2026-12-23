@@ -117,6 +117,12 @@ pub fn advance_deadline(state: &Path) {
     drain(state);
     let path = state.join("schedule.json");
     let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    schedule["next"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
+    let period = schedule["periods"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    period["next"] = serde_json::json!(Utc::now() - chrono::Duration::days(1));
     fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
 }

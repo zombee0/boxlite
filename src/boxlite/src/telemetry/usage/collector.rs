@@ -4,6 +4,7 @@ use super::{
     Origin,
     counts::{self, Context},
     launcher,
+    record::dispatch,
     schedule::Target,
     state::{self, State},
 };
@@ -21,6 +22,10 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -42,10 +47,25 @@ struct Client<C, T> {
 }
 
 thread_local! {
-    static CHANNEL: std::cell::RefCell<Option<Channel>> = const { std::cell::RefCell::new(None) };
+    static CHANNEL: std::cell::RefCell<Option<Arc<Channel>>> = const { std::cell::RefCell::new(None) };
+}
+
+// Register a connection only on open. A process opt-out must also release
+// sockets cached on other threads, without locking on every record.
+static CHANNELS: Mutex<Vec<Weak<Channel>>> = Mutex::new(Vec::new());
+
+pub(in crate::telemetry) fn disconnect() {
+    let mut channels = CHANNELS.lock().unwrap_or_else(|err| err.into_inner());
+    for channel in channels.drain(..).filter_map(|weak| weak.upgrade()) {
+        if channel.pid == std::process::id() {
+            channel.closed.store(true, Ordering::Release);
+            let _ = channel.stream.shutdown(std::net::Shutdown::Write);
+        }
+    }
 }
 
 struct Channel {
+    closed: AtomicBool,
     pid: u32,
     path: PathBuf,
     stream: UnixStream,
@@ -115,14 +135,25 @@ impl Origin {
                     .try_borrow_mut()
                     .map_err(|_| io::ErrorKind::WouldBlock)?;
                 let pid = std::process::id();
-                if channel
-                    .as_ref()
-                    .is_none_or(|c| c.path != path || c.pid != pid)
-                {
+                if channel.as_ref().is_none_or(|c| {
+                    c.path != path || c.pid != pid || c.closed.load(Ordering::Acquire)
+                }) {
                     let stream = open(&self.root, &path)?;
-                    *channel = Some(Channel { pid, path, stream });
+                    let new = Arc::new(Channel {
+                        pid,
+                        path,
+                        stream,
+                        closed: AtomicBool::new(false),
+                    });
+                    let mut channels = CHANNELS.lock().unwrap_or_else(|err| err.into_inner());
+                    if !config::process_allowed() {
+                        return Ok(());
+                    }
+                    channels.retain(|weak| weak.strong_count() > 0);
+                    channels.push(Arc::downgrade(&new));
+                    *channel = Some(new);
                 }
-                let stream = &mut channel.as_mut().unwrap().stream;
+                let mut stream = &channel.as_ref().unwrap().stream;
                 // A partial frame has no newline. Close the stream so the reader
                 // discards its incomplete tail before the local fallback writes it.
                 if stream.write(&line).is_ok_and(|n| n == line.len()) {
@@ -140,6 +171,7 @@ async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Resul
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let mut origin = None;
+    let mut series = None;
     loop {
         line.clear();
         (&mut reader)
@@ -163,12 +195,35 @@ async fn read_client(stream: tokio::net::UnixStream, path: PathBuf) -> io::Resul
             .is_some_and(|o: &Origin| o.context != context || o.target != target)
         {
             origin = None;
+            series = None;
         }
-        let client = origin.get_or_insert_with(|| Origin::writer(root.into(), context, target));
-        if client.persist(&settings, &record).is_err() {
-            tracing::debug!("could not persist usage");
+        let client = origin.get_or_insert_with(|| Origin {
+            root: root.into(),
+            context,
+            target,
+            namespace: String::new(),
+        });
+        match client.persist(&settings, &record, &mut series) {
+            Ok(Some(schedule)) => {
+                if dispatch(root, &settings, &schedule, Some(&client.context)).is_err() {
+                    tracing::debug!("could not launch telemetry uploader");
+                }
+            }
+            Ok(None) => (),
+            Err(_) => tracing::debug!("could not persist usage"),
         }
     }
+}
+
+fn tick(root: &Path, path: &Path) -> io::Result<Duration> {
+    if let Some(settings) = config::allowed(root)?
+        && address(root, &settings) == path
+    {
+        let state = State::producer(root)?;
+        let schedule = state.schedule(Utc::now(), settings.interval_hours)?;
+        return dispatch(root, &settings, &schedule, None);
+    }
+    Ok(Duration::from_secs(60))
 }
 
 pub async fn collect() -> io::Result<()> {
@@ -185,10 +240,16 @@ pub async fn collect() -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(listener)?;
     let mut clients = tokio::task::JoinSet::new();
+    // Keep this deadline outside select so new connections cannot postpone it.
+    let mut wake = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         tokio::select! {
             result = listener.accept() => {
                 clients.spawn(read_client(result?.0, path.clone()));
+            }
+            _ = tokio::time::sleep_until(wake), if !clients.is_empty() => {
+                let delay = tick(&root, &path).unwrap_or(Duration::from_secs(10));
+                wake = tokio::time::Instant::now() + delay;
             }
             _ = clients.join_next(), if !clients.is_empty() => {}
             _ = tokio::time::sleep(Duration::from_millis(100)), if clients.is_empty() => {

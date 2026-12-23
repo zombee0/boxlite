@@ -78,7 +78,15 @@ fn user_config_controls_existing_and_future_runtimes_and_detached_uploads() {
     advance_deadline(&state);
     let schedule: Value =
         serde_json::from_slice(&fs::read(state.join("schedule.json")).unwrap()).unwrap();
-    assert_eq!(schedule["interval"], 3);
+    assert_eq!(
+        schedule["periods"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["interval"],
+        3
+    );
 
     let upload = || {
         Command::new(root.join("boxlite-telemetry-upload"))
@@ -98,4 +106,79 @@ fn user_config_controls_existing_and_future_runtimes_and_detached_uploads() {
     assert_eq!(body["installation_id"], marker["installation_id"]);
     assert_eq!(body["pending_days"][0]["counts"]["sdk.codebox.run"], 2);
     assert!(!body.to_string().contains(root.to_str().unwrap()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn runtimes_do_not_start_individual_timer_threads() {
+    const NAME: &str = "runtimes_do_not_start_individual_timer_threads";
+    if env::var_os("BOXLITE_MANY_RUNTIMES").is_some() {
+        let runtimes: Vec<_> = (0..32)
+            .map(|_| {
+                let runtime = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+                    "https://api.boxlite.ai",
+                ))
+                .unwrap();
+                runtime.record_sdk_feature("sdk.codebox.run");
+                runtime
+            })
+            .collect();
+        let clocks = fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter_map(|t| fs::read_to_string(t.path().join("comm")).ok())
+            .filter(|name| name.trim() == "boxlite-usage-c")
+            .count();
+        assert_eq!(clocks, 0);
+        drop(runtimes);
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    let mut proc = child(&root, &listener, NAME)
+        .arg("--nocapture")
+        .env("BOXLITE_MANY_RUNTIMES", "1")
+        .spawn()
+        .unwrap();
+    let marker = receive(&listener, "204 No Content");
+    assert!(proc.wait().unwrap().success());
+    assert_eq!(marker["active_today"]["backend"], "cloud");
+    support::drain(&state);
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn process_opt_out_releases_idle_collector_connections() {
+    const NAME: &str = "process_opt_out_releases_idle_collector_connections";
+    if let Some(path) = env::var_os("BOXLITE_OPTOUT_CHILD") {
+        let root = std::path::Path::new(&path);
+        let rt = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+            "https://api.boxlite.ai",
+        ))
+        .unwrap();
+        rt.record_sdk_feature("sdk.codebox.run");
+        support::until(|| root.join("disable").exists().then_some(()));
+        std::thread::spawn(|| boxlite::set_telemetry_enabled(false))
+            .join()
+            .unwrap();
+        rt.record_sdk_feature("sdk.codebox.run");
+        fs::write(root.join("disabled"), []).unwrap();
+        support::until(|| root.join("resume").exists().then_some(()));
+        boxlite::set_telemetry_enabled(true);
+        rt.record_sdk_feature("sdk.codebox.run");
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    let mut proc = child(&root, &listener, NAME)
+        .env("BOXLITE_OPTOUT_CHILD", &root)
+        .spawn()
+        .unwrap();
+    receive(&listener, "204 No Content");
+    fs::write(root.join("disable"), []).unwrap();
+    support::until(|| root.join("disabled").exists().then_some(()));
+    support::drain(&state);
+    advance_deadline(&state);
+    fs::write(root.join("resume"), []).unwrap();
+    assert!(proc.wait().unwrap().success());
+    let counts = receive(&listener, "204 No Content");
+    assert_eq!(counts["pending_days"][0]["counts"]["sdk.codebox.run"], 2);
 }

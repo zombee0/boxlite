@@ -69,10 +69,11 @@ runtimes, including the default runtime used by `SimpleBox`.
 | Rust | `boxlite::set_telemetry_enabled(false)` | `boxlite::set_telemetry_enabled(true)` |
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
-The SDK switch defaults to enabled when the process starts
-and never writes a preference. The process switch stops new collection and launches. A detached sender
-already running can finish its request. Re-enabling can resume previously queued events that are still
-valid. Activities during the pause are skipped.
+The SDK switch defaults to enabled and never writes a preference.
+Disabling it stops collection and disconnects this process from the collector,
+including connections on other threads. Records already handed off can still
+be processed. Other clients can continue to use the shared queue. Re-enabling
+reconnects on the next record and skips activities during the pause.
 
 ## Choose the receiver
 
@@ -277,7 +278,7 @@ increment registered counters atomically. The sender reads each counter
 atomically, so a call that changes several counters can straddle two
 snapshots. The next upload covers any increments after each counter was read.
 
-A client can reuse a mapping for up to one second. Each call checks
+The collector can reuse a mapping for up to one second. Each call checks
 preferences, the receiver, the user state directory, the UTC day and
 whether the mapped file still exists. The periodic deadline also expires
 the cache. Disabling collection unlinks the mapped files.
@@ -311,6 +312,33 @@ The uploader claims the daily slot before HTTP. A failed attempt leaves
 the counts available for later delivery. The receiver can recover the
 pair's activity from these counts.
 
+### Shared scheduling
+
+Each collector has one timer on its existing event loop. Creating a runtime
+adds no timer thread. A record can trigger an immediate upload. The timer
+handles a due upload while clients stay connected without sending more records.
+It checks the current destination and user preference before starting a sender.
+
+```text
+SDKs and CLI ── Unix socket ──► Collector ──► mmap counters and JSONL
+                                   │
+                              shared timer ◄──► schedule.json
+                                   │
+                                   └──► Uploader ── HTTP ──► Receiver
+```
+
+The schedule keeps a deadline per destination digest, separate from daily
+activity. For example, first use at 23:00 UTC sets a 24-hour deadline at
+23:00 the following day. Midnight resets only the daily activity slots.
+An idle timer never creates a new day of activity. If the deadline coincides
+with first use, the sender sends the daily marker first, then includes
+today's increments in the separate data requests.
+
+After the last client disconnects the collector drains the socket and exits.
+The next client checks the persisted deadline and catches up once, even
+after several idle days. The next period starts when the sender claims it.
+Changing the interval recalculates the deadline from the same starting time.
+
 ### What happens before a call returns
 
 Each enabled client checks its reporting settings and writes a bounded
@@ -331,7 +359,8 @@ for new clients, then removes the socket and exits. A successful local
 write does not guarantee persistence if the collector or machine crashes.
 
 If the local connection fails, the client tries to record directly.
-This can take longer on a busy or slow filesystem. The sender syncs
+This can take longer on a busy or slow filesystem. These records wait for
+a collector to schedule delivery. The sender syncs
 its claim before HTTP and saves acknowledgements separately.
 
 The sender checks the destination and opt-out again before sending.

@@ -2,7 +2,7 @@ use super::{
     Origin, Usage,
     collector::Record,
     counts, launcher,
-    schedule::Due,
+    schedule::{Due, Schedule},
     state::{self, State},
 };
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     telemetry::{Kind, Trigger, config, event::Event},
 };
 use chrono::Utc;
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::Path, time::Duration};
 use uuid::Uuid;
 
 pub(super) struct Series {
@@ -21,143 +21,120 @@ pub(super) struct Series {
 }
 
 impl Origin {
-    pub(super) fn writer(
-        root: PathBuf,
-        context: counts::Context,
-        target: super::schedule::Target,
-    ) -> Self {
-        Self {
-            root,
-            context,
-            target,
-            namespace: String::new(),
-            timer: Default::default(),
-            series: Default::default(),
-        }
-    }
-
-    // A preference change can win the writer lock after the first policy check.
-    fn still_allowed(&self, settings: &config::Settings) -> io::Result<bool> {
-        Ok(config::allowed(&self.root)?.is_some_and(|current| {
-            current.endpoint == settings.endpoint
-                && current.interval_hours == settings.interval_hours
-        }))
-    }
-
-    fn submit(&self, record: Record) -> io::Result<Option<u8>> {
+    fn submit(&self, record: Record) -> io::Result<()> {
         let Some(settings) = config::allowed(&self.root)? else {
-            return Ok(None);
+            return Ok(());
         };
         if cfg!(test) || self.enqueue(&settings, &record).is_err() {
-            self.persist(&settings, &record)?;
+            // If IPC is unavailable, keep the data for the next collector.
+            // A host application never schedules or launches an HTTP sender.
+            self.persist(&settings, &record, &mut None)?;
         }
-        Ok(Some(settings.interval_hours))
-    }
-
-    fn count(&self, keys: &[&str]) -> io::Result<Option<u8>> {
-        self.submit(Record::Count(
-            Utc::now(),
-            keys.iter().map(|key| key.to_string()).collect(),
-        ))
+        Ok(())
     }
 
     pub(super) fn persist(
         &self,
-        settings: &crate::telemetry::Settings,
+        settings: &config::Settings,
         record: &Record,
-    ) -> io::Result<()> {
+        cache: &mut Option<Series>,
+    ) -> io::Result<Option<Schedule>> {
         let (now, keys) = match record {
             Record::Count(now, keys) => (*now, keys.iter().map(String::as_str).collect::<Vec<_>>()),
-            Record::Trace(event) => {
-                let state = State::producer(&self.root)?;
-                if !self.still_allowed(settings)? {
-                    return Ok(());
-                }
-                state.identity()?;
-                let mut event = event.clone();
-                if let Some(id) = event.box_ref {
-                    event.box_ref = Some(state.reference("client", &id.to_string())?);
-                }
-                return state.append(settings.endpoint.as_str(), &self.context, event);
-            }
+            Record::Trace(event) => (event.timestamp, Vec::new()),
         };
         let endpoint = settings.endpoint.as_str();
-        let root = &self.root;
         if !keys.is_empty()
-            && let Ok(cache) = self.series.try_lock()
             && let Some(series) = cache.as_ref()
             && series.endpoint == endpoint
             && series.day == now.date_naive()
             && now < series.until
             && series.page.cached_increment(&keys)?
         {
-            return Ok(());
+            return Ok(None);
         }
-        let state = State::producer(root)?;
-        if !self.still_allowed(settings)? {
-            return Ok(());
+        let state = State::producer(&self.root)?;
+        if !still_allowed(&self.root, settings)? {
+            return Ok(None);
         }
-        let page = if keys.is_empty() {
-            None
-        } else {
-            Some(state.increment(endpoint, now.date_naive(), &self.context, &keys)?)
-        };
-        let mut schedule = state.schedule(now, settings.interval_hours)?;
-        let active = keys.iter().any(|key| counts::active(key));
-        if active && !schedule.known(&self.context) {
-            // Only one producer registers this pair. Other producers have
-            // already recorded their counts and can return immediately.
-            let election = state::open_private(
-                &state
-                    .root
-                    .join(format!("{}.lock", self.context.first_lease())),
-            )?;
-            if election.try_lock().is_err() {
-                return Ok(());
+        let page = match record {
+            Record::Trace(event) => {
+                state.identity()?;
+                let mut event = event.clone();
+                if let Some(id) = event.box_ref {
+                    event.box_ref = Some(state.reference("client", &id.to_string())?);
+                }
+                state.append(endpoint, &self.context, event)?;
+                None
             }
+            Record::Count(..) => {
+                Some(state.increment(endpoint, now.date_naive(), &self.context, &keys)?)
+            }
+        };
+        let active = keys.iter().any(|key| counts::active(key));
+        let mut schedule = state.schedule(now, settings.interval_hours)?;
+        if schedule.deadline(endpoint).is_none() || (active && !schedule.known(&self.context)) {
             let _guard = state.lock_schedule()?;
             schedule = state.schedule(now, settings.interval_hours)?;
-            schedule.register(&state, endpoint, &self.context, &self.target)?;
+            schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
         }
         if let Some(page) = page
             && schedule.known(&self.context)
-            && let Ok(mut cached) = self.series.try_lock()
+            && let Some(next) = schedule.deadline(endpoint)
         {
-            *cached = Some(Series {
+            *cache = Some(Series {
                 page,
                 endpoint: endpoint.into(),
                 day: now.date_naive(),
-                until: schedule.next.min(now + chrono::Duration::seconds(1)),
+                until: next.min(now + chrono::Duration::seconds(1)),
             });
         }
-        if let Some(task) = schedule.due(now, endpoint)
-            && !cfg!(test)
-        {
-            let name = match task {
-                Due::First(_) if schedule.unclaimed(&self.context, endpoint) => {
-                    self.context.first_lease()
-                }
-                Due::First(active) => active.context.first_lease(),
-                Due::Periodic => "periodic".into(),
-            };
-            let lease = state.root.join(&name);
-            let guard = state::open_private(&state.root.join(format!("{name}.lock")))?;
-            if guard.try_lock().is_ok()
-                && state::read::<i64>(&lease)?.is_none_or(|last| {
-                    last.div_euclid(86400) != now.timestamp().div_euclid(86400)
-                        || now.timestamp() - last >= 10
-                })
-            {
-                state::replace(&lease, &now.timestamp())?;
-                drop(state);
-                drop(guard);
-                if self.still_allowed(settings)? {
-                    launcher::start(None)?;
-                }
-            }
-        }
-        Ok(())
+        Ok(Some(schedule))
     }
+}
+
+fn still_allowed(root: &Path, settings: &config::Settings) -> io::Result<bool> {
+    Ok(config::allowed(root)?.is_some_and(|current| {
+        current.endpoint == settings.endpoint && current.interval_hours == settings.interval_hours
+    }))
+}
+
+// Only the collector calls this, on a record or on its single wake-up timer.
+pub(super) fn dispatch(
+    root: &Path,
+    settings: &config::Settings,
+    schedule: &Schedule,
+    preferred: Option<&counts::Context>,
+) -> io::Result<Duration> {
+    let endpoint = settings.endpoint.as_str();
+    let now = Utc::now();
+    let Some(task) = schedule.due(now, endpoint) else {
+        return Ok(schedule
+            .deadline(endpoint)
+            .and_then(|next| (next - now).to_std().ok())
+            .unwrap_or(Duration::from_secs(60))
+            .min(Duration::from_secs(60)));
+    };
+    let name = match task {
+        Due::First(active) => preferred
+            .filter(|ctx| schedule.unclaimed(ctx, endpoint))
+            .unwrap_or(&active.context)
+            .first_lease(),
+        Due::Periodic => format!("periodic-{}", counts::digest(endpoint.as_bytes())),
+    };
+    let lease = root.join(&name);
+    let guard = state::open_private(&root.join(format!("{name}.lock")))?;
+    if guard.try_lock().is_ok()
+        && state::read::<i64>(&lease)?.is_none_or(|last| {
+            last.div_euclid(86400) != now.timestamp().div_euclid(86400)
+                || now.timestamp() - last >= 10
+        })
+        && still_allowed(root, settings)?
+    {
+        state::replace(&lease, &now.timestamp())?;
+        launcher::start(None)?;
+    }
+    Ok(Duration::from_secs(1))
 }
 
 impl Usage {
@@ -187,31 +164,12 @@ impl Usage {
         let Some(origin) = &self.0 else {
             return;
         };
-        match origin.count(keys) {
-            Ok(Some(hours)) if hours < 24 && !cfg!(test) => {
-                origin.timer.get_or_init(|| {
-                    let weak = Arc::downgrade(origin);
-                    if std::thread::Builder::new()
-                        .name("boxlite-usage-clock".into())
-                        .spawn(move || {
-                            loop {
-                                std::thread::sleep(Duration::from_secs(60));
-                                let Some(origin) = weak.upgrade() else {
-                                    break;
-                                };
-                                if origin.count(&[]).is_err() {
-                                    tracing::debug!("telemetry timer skipped");
-                                }
-                            }
-                        })
-                        .is_err()
-                    {
-                        tracing::debug!("telemetry timer unavailable");
-                    }
-                });
-            }
-            Err(_) => tracing::debug!("usage not recorded"),
-            _ => {}
+        if keys.is_empty() || !config::process_allowed() {
+            return;
+        }
+        let record = Record::Count(Utc::now(), keys.iter().map(|key| key.to_string()).collect());
+        if origin.submit(record).is_err() {
+            tracing::debug!("usage not recorded");
         }
     }
 
@@ -225,6 +183,9 @@ impl Usage {
         let Some(origin) = &self.0 else {
             return;
         };
+        if !config::process_allowed() {
+            return;
+        }
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
             .chain_update(origin.namespace.as_bytes())
@@ -315,15 +276,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let usage = Usage::test(tmp.path(), Sdk::Rust);
         let root = tmp.path().join("test-state");
-        usage.count(&["execution.start"]);
+        let settings = config::allowed(&root).unwrap().unwrap();
+        let mut cache = None;
+        let mut increment = || {
+            let record = Record::Count(Utc::now(), vec!["execution.start".into()]);
+            usage
+                .0
+                .as_ref()
+                .unwrap()
+                .persist(&settings, &record, &mut cache)
+                .unwrap();
+            assert!(cache.is_some());
+        };
+        increment();
         let state = State::acquire(&root).unwrap();
         let before = state.identity().unwrap();
         {
             let _pause = state.pause_writers().unwrap();
             std::fs::remove_dir_all(root.join("pending")).unwrap();
         }
-        usage.count(&["execution.start"]);
-        usage.count(&["execution.start"]);
+        increment();
+        increment();
         let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
         assert_eq!(batch.series[0].counts["execution.start"], 2);
         assert_eq!(state.identity().unwrap(), before);

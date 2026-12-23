@@ -84,7 +84,7 @@ fn process_disabled_by() -> Option<&'static str> {
         Some("DO_NOT_TRACK")
     } else if env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")) {
         Some("BOXLITE_TELEMETRY")
-    } else if !super::PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if !process_allowed() {
         Some("process setting")
     } else {
         None
@@ -101,6 +101,10 @@ pub struct Settings {
 
 pub fn settings() -> io::Result<Settings> {
     resolve(&usage::directory()?, process_disabled_by())
+}
+
+pub(super) fn process_allowed() -> bool {
+    super::PROCESS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {

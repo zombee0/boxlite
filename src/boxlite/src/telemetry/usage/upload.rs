@@ -220,7 +220,7 @@ pub async fn send() -> io::Result<()> {
     let client = http::client_builder().build().map_err(io::Error::other)?;
     // Markers can proceed while another uploader is sending a large journal.
     let marker_lock = sender_lock(&root.join("marker.lock")).await?;
-    let (id, due, day) = {
+    let (id, due, through) = {
         let state = State::acquire(&root)?;
         if config::allowed(&root)?.is_none_or(|s| s.endpoint != settings.endpoint) {
             return Ok(());
@@ -228,13 +228,19 @@ pub async fn send() -> io::Result<()> {
         let guard = state.lock_schedule()?;
         let now = Utc::now();
         let mut schedule = state.schedule(now, settings.interval_hours)?;
+        let today = now.date_naive();
+        let through = if schedule.deadline(endpoint).is_some_and(|next| next <= now) {
+            today
+        } else {
+            today - chrono::Duration::days(1)
+        };
         let Some(due) = schedule.claim(&state, now, endpoint)? else {
             return Ok(());
         };
         drop(guard);
         std::fs::File::open(root.join("schedule.json"))?.sync_all()?;
         std::fs::File::open(&root)?.sync_all()?;
-        (state.identity()?, due, now.date_naive())
+        (state.identity()?, due, through)
     };
     let sender = Sender {
         root: &root,
@@ -242,17 +248,16 @@ pub async fn send() -> io::Result<()> {
         id,
         client,
     };
-    let (marker, through) = match due {
+    let marker = match due {
         Due::First(active) => {
             let marker = Marker::new(&active);
-            let result = if marker.valid() {
+            if marker.valid() {
                 sender.post(Payload::ActiveToday(marker)).await
             } else {
                 Err(io::Error::other("invalid telemetry marker"))
-            };
-            (result, day - chrono::Duration::days(1))
+            }
         }
-        Due::Periodic => (Ok(()), day),
+        Due::Periodic => Ok(()),
     };
     drop(marker_lock);
     let history = sender.flush(through).await;

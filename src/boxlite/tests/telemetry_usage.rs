@@ -506,3 +506,78 @@ fn retry_freezes_delta_while_short_clients_keep_counting() {
     assert_ne!(second["batch_id"], first["batch_id"]);
     assert_eq!(second["counts"]["execution.start"], 2);
 }
+
+#[test]
+fn overdue_period_survives_daily_reset_without_another_user_action() {
+    let (_tmp, root, listener, state) = package_client();
+    let launch = || {
+        assert!(
+            child(&root, &listener, "detached_upload")
+                .env_remove("BOXLITE_TELEMETRY_INTERVAL")
+                .env("BOXLITE_TEST_USAGE_CHILD", "python")
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    launch();
+    let id = receive(&listener, "204 No Content")["installation_id"].clone();
+    advance_deadline(&state);
+    let path = state.join("schedule.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["day"] = (Utc::now().date_naive() - chrono::Duration::days(1))
+        .to_string()
+        .into();
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+    fs::remove_file(state.join("first-Some(Python)-Local")).unwrap();
+    launch();
+    let marker = receive(&listener, "204 No Content");
+    assert_eq!(marker["installation_id"], id);
+    assert_eq!(marker["active_today"]["sdk"], "python");
+    let counts = receive(&listener, "204 No Content");
+    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 2);
+}
+
+#[test]
+fn connected_idle_client_uploads_when_the_period_expires() {
+    const IDLE: &str = "BOXLITE_IDLE_TEST";
+    if let Some(stop) = env::var_os(IDLE) {
+        let usage = Usage::new(Sdk::Python, None);
+        usage.count(&["execution.start"]);
+        until(|| Path::new(&stop).exists().then_some(()));
+        drop(usage);
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    assert!(
+        child(&root, &listener, "detached_upload")
+            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+            .status()
+            .unwrap()
+            .success()
+    );
+    receive(&listener, "204 No Content");
+    drain(&state);
+    let path = state.join("schedule.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["periods"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()["next"] = serde_json::json!(Utc::now() + chrono::Duration::seconds(2));
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let stop = root.join("done");
+    let mut proc = child(
+        &root,
+        &listener,
+        "connected_idle_client_uploads_when_the_period_expires",
+    )
+    .env(IDLE, &stop)
+    .spawn()
+    .unwrap();
+    let counts = receive(&listener, "204 No Content");
+    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 2);
+    fs::write(stop, []).unwrap();
+    assert!(proc.wait().unwrap().success());
+}

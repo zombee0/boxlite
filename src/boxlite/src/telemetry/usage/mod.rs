@@ -2,6 +2,7 @@
 mod budget;
 mod collector;
 pub use collector::collect;
+pub(super) use collector::disconnect;
 mod counts;
 mod events;
 mod launcher;
@@ -71,8 +72,6 @@ struct Origin {
     context: Context,
     target: schedule::Target,
     namespace: String,
-    timer: std::sync::OnceLock<()>,
-    series: std::sync::Mutex<Option<record::Series>>,
 }
 
 impl Usage {
@@ -120,7 +119,9 @@ impl Usage {
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(Origin {
                 namespace: counts::digest(resources),
-                ..Origin::writer(root, context, schedule::Target::current())
+                root,
+                context,
+                target: schedule::Target::current(),
             })
         }))
     }
