@@ -103,18 +103,7 @@ pub fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
     cmd
 }
 
-pub fn drain(state: &Path) {
-    until(|| {
-        (!fs::read_dir(state)
-            .ok()?
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("w1-")))
-        .then_some(())
-    });
-}
-
 pub fn advance_deadline(state: &Path) {
-    drain(state);
     let path = state.join("schedule.json");
     let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let period = schedule["periods"]

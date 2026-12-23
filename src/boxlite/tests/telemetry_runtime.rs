@@ -108,10 +108,9 @@ fn user_config_controls_existing_and_future_runtimes_and_detached_uploads() {
     assert!(!body.to_string().contains(root.to_str().unwrap()));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn runtimes_do_not_start_individual_timer_threads() {
-    const NAME: &str = "runtimes_do_not_start_individual_timer_threads";
+fn many_runtimes_share_one_daily_marker() {
+    const NAME: &str = "many_runtimes_share_one_daily_marker";
     if env::var_os("BOXLITE_MANY_RUNTIMES").is_some() {
         let runtimes: Vec<_> = (0..32)
             .map(|_| {
@@ -123,17 +122,10 @@ fn runtimes_do_not_start_individual_timer_threads() {
                 runtime
             })
             .collect();
-        let clocks = fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter_map(|t| fs::read_to_string(t.path().join("comm")).ok())
-            .filter(|name| name.trim() == "boxlite-usage-c")
-            .count();
-        assert_eq!(clocks, 0);
         drop(runtimes);
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, _state) = package_client();
     let mut proc = child(&root, &listener, NAME)
         .arg("--nocapture")
         .env("BOXLITE_MANY_RUNTIMES", "1")
@@ -142,7 +134,6 @@ fn runtimes_do_not_start_individual_timer_threads() {
     let marker = receive(&listener, "204 No Content");
     assert!(proc.wait().unwrap().success());
     assert_eq!(marker["active_today"]["backend"], "cloud");
-    support::drain(&state);
     assert!(listener.accept().is_err());
 }
 
@@ -175,10 +166,57 @@ fn process_opt_out_releases_idle_collector_connections() {
     receive(&listener, "204 No Content");
     fs::write(root.join("disable"), []).unwrap();
     support::until(|| root.join("disabled").exists().then_some(()));
-    support::drain(&state);
     advance_deadline(&state);
     fs::write(root.join("resume"), []).unwrap();
     assert!(proc.wait().unwrap().success());
     let counts = receive(&listener, "204 No Content");
     assert_eq!(counts["pending_days"][0]["counts"]["sdk.codebox.run"], 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_clock_lifecycle() {
+    const NAME: &str = "process_clock_lifecycle";
+    if env::var_os("CLOCK_PROBE").is_some() {
+        let clocks = || {
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| fs::read_to_string(e.path().join("comm")).ok())
+                .filter(|s| s.trim() == "bl-usage-timer")
+                .count()
+        };
+        let runtimes: Vec<_> = (0..32)
+            .map(|_| {
+                let rt = boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+                    "https://api.boxlite.ai",
+                ))
+                .unwrap();
+                rt.record_sdk_feature("sdk.codebox.run");
+                rt
+            })
+            .collect();
+        support::until(|| (clocks() == 1).then_some(()));
+        println!("32 runtimes clocks={}", clocks());
+        assert_eq!(clocks(), 1);
+        std::thread::spawn(|| boxlite::set_telemetry_enabled(false))
+            .join()
+            .unwrap();
+        support::until(|| (clocks() == 0).then_some(()));
+        println!("disabled clocks={}", clocks());
+        boxlite::set_telemetry_enabled(true);
+        runtimes[0].record_sdk_feature("sdk.codebox.run");
+        support::until(|| (clocks() == 1).then_some(()));
+        println!("resumed clocks={}", clocks());
+        return;
+    }
+    let (_tmp, root, listener, _state) = package_client();
+    let mut p = child(&root, &listener, NAME)
+        .env("CLOCK_PROBE", "1")
+        .arg("--nocapture")
+        .stdout(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    receive(&listener, "204 No Content");
+    assert!(p.wait().unwrap().success());
 }

@@ -1,7 +1,5 @@
 use super::{
-    Origin, Usage,
-    collector::Record,
-    counts, launcher,
+    Origin, Usage, clock, counts, launcher,
     schedule::{Due, Schedule},
     state::{self, State},
 };
@@ -20,28 +18,50 @@ pub(super) struct Series {
     page: counts::Page,
 }
 
+enum Record<'a> {
+    Count(chrono::DateTime<Utc>, &'a [&'a str]),
+    Trace(Event),
+}
+
 impl Origin {
     fn submit(&self, record: Record) -> io::Result<()> {
         let Some(settings) = config::allowed(&self.root)? else {
             return Ok(());
         };
-        if cfg!(test) || self.enqueue(&settings, &record).is_err() {
-            // If IPC is unavailable, keep the data for the next collector.
-            // A host application never schedules or launches an HTTP sender.
-            self.persist(&settings, &record, &mut None)?;
+        let started = !cfg!(test)
+            && clock::start(&self.root).unwrap_or_else(|_| {
+                tracing::debug!("telemetry timer unavailable");
+                true
+            });
+        let schedule = {
+            let mut cache = self.series.try_lock().ok();
+            // First use after process opt-in must re-read any overdue deadline.
+            if started && let Some(slot) = cache.as_deref_mut() {
+                *slot = None;
+            }
+            self.persist(
+                &settings,
+                &record,
+                cache.as_deref_mut().unwrap_or(&mut None),
+            )?
+        };
+        if !cfg!(test)
+            && let Some(schedule) = schedule
+        {
+            dispatch(&self.root, &settings, &schedule, Some(&self.context))?;
         }
         Ok(())
     }
 
-    pub(super) fn persist(
+    fn persist(
         &self,
         settings: &config::Settings,
         record: &Record,
         cache: &mut Option<Series>,
     ) -> io::Result<Option<Schedule>> {
         let (now, keys) = match record {
-            Record::Count(now, keys) => (*now, keys.iter().map(String::as_str).collect::<Vec<_>>()),
-            Record::Trace(event) => (event.timestamp, Vec::new()),
+            Record::Count(now, keys) => (*now, *keys),
+            Record::Trace(event) => (event.timestamp, [].as_slice()),
         };
         let endpoint = settings.endpoint.as_str();
         if !keys.is_empty()
@@ -49,7 +69,7 @@ impl Origin {
             && series.endpoint == endpoint
             && series.day == now.date_naive()
             && now < series.until
-            && series.page.cached_increment(&keys)?
+            && series.page.cached_increment(keys)?
         {
             return Ok(None);
         }
@@ -68,15 +88,31 @@ impl Origin {
                 None
             }
             Record::Count(..) => {
-                Some(state.increment(endpoint, now.date_naive(), &self.context, &keys)?)
+                Some(state.increment(endpoint, now.date_naive(), &self.context, keys)?)
             }
         };
         let active = keys.iter().any(|key| counts::active(key));
         let mut schedule = state.schedule(now, settings.interval_hours)?;
         if schedule.deadline(endpoint).is_none() || (active && !schedule.known(&self.context)) {
+            // Only one producer needs to register a given pair and destination.
+            let key = if active {
+                self.context.first_lease()
+            } else {
+                "initial".into()
+            };
+            let path = state.root.join(format!(
+                "register-{key}-{}.lock",
+                counts::digest(endpoint.as_bytes())
+            ));
+            let election = state::open_private(&path)?;
+            if election.try_lock().is_err() {
+                return Ok(Some(schedule));
+            }
             let _guard = state.lock_schedule()?;
             schedule = state.schedule(now, settings.interval_hours)?;
-            schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
+            if schedule.deadline(endpoint).is_none() || (active && !schedule.known(&self.context)) {
+                schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
+            }
         }
         if let Some(page) = page
             && schedule.known(&self.context)
@@ -99,7 +135,7 @@ fn still_allowed(root: &Path, settings: &config::Settings) -> io::Result<bool> {
     }))
 }
 
-// Only the collector calls this, on a record or on its single wake-up timer.
+// A producer and its idle timer share the same cross-process lease.
 pub(super) fn dispatch(
     root: &Path,
     settings: &config::Settings,
@@ -132,7 +168,7 @@ pub(super) fn dispatch(
         && still_allowed(root, settings)?
     {
         state::replace(&lease, &now.timestamp())?;
-        launcher::start(None)?;
+        launcher::start()?;
     }
     Ok(Duration::from_secs(1))
 }
@@ -167,7 +203,7 @@ impl Usage {
         if keys.is_empty() || !config::process_allowed() {
             return;
         }
-        let record = Record::Count(Utc::now(), keys.iter().map(|key| key.to_string()).collect());
+        let record = Record::Count(Utc::now(), keys);
         if origin.submit(record).is_err() {
             tracing::debug!("usage not recorded");
         }
@@ -279,7 +315,7 @@ mod tests {
         let settings = config::allowed(&root).unwrap().unwrap();
         let mut cache = None;
         let mut increment = || {
-            let record = Record::Count(Utc::now(), vec!["execution.start".into()]);
+            let record = Record::Count(Utc::now(), &["execution.start"]);
             usage
                 .0
                 .as_ref()

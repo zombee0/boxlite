@@ -14,7 +14,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use support::{advance_deadline, child, drain, package_client, receive, until};
+use support::{advance_deadline, child, package_client, receive, until};
 
 #[test]
 fn relative_client_finds_its_packaged_uploader() {
@@ -117,7 +117,6 @@ fn detached_upload() {
 
     // Stage a real unconfirmed increment as a four-day-old journal.
     assert!(launch("python").status().unwrap().success());
-    drain(&state);
     let old = Utc::now().date_naive() - chrono::Duration::days(4);
     let old_dir = dest.join(old.to_string());
     fs::rename(&today, &old_dir).unwrap();
@@ -151,7 +150,6 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
                 .success()
         );
         let marker = receive(&listener, "204 No Content");
-        drain(&state);
         let dest = fs::read_dir(state.join("pending"))
             .unwrap()
             .next()
@@ -321,7 +319,6 @@ fn recording_does_not_wait_for_the_uploaders_state_lock() {
             .unwrap()
             .success()
     );
-    drain(&state);
     let recorded = state.join("pending").exists();
     lock.unlock().unwrap();
     assert!(
@@ -402,7 +399,6 @@ fn latency_budget() {
     let mut over = burst("install");
     let first = receive(&listener, "204 No Content");
     assert_eq!(first["active_today"]["sdk"], "rust");
-    drain(&state);
     let old = Utc::now().date_naive() - chrono::Duration::days(1);
     let dest = fs::read_dir(state.join("pending"))
         .unwrap()
@@ -421,7 +417,6 @@ fn latency_budget() {
     fs::write(schedule, serde_json::to_vec(&data).unwrap()).unwrap();
     fs::remove_file(state.join("first-Some(Rust)-Local")).unwrap();
     over += burst("next day");
-    drain(&state);
     let next = receive(&listener, "204 No Content");
     assert_eq!(next["installation_id"], first["installation_id"]);
     assert_eq!(next["active_today"]["sdk"], "rust");
@@ -557,7 +552,6 @@ fn connected_idle_client_uploads_when_the_period_expires() {
             .success()
     );
     receive(&listener, "204 No Content");
-    drain(&state);
     let path = state.join("schedule.json");
     let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     data["periods"]
