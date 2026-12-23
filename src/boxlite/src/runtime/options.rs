@@ -1893,6 +1893,7 @@ pub(crate) enum ArchiveImportPolicy {
 pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
+    pub(crate) restore_key: Option<String>,
 }
 
 impl BoxArchive {
@@ -1905,6 +1906,7 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
+            restore_key: None,
         }
     }
 
@@ -1919,12 +1921,23 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
+            restore_key: None,
         }
     }
 
     /// Path to the archive file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Bind a trusted local Runner import to its restore operation.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn for_runner_restore(path: impl Into<PathBuf>, key: String) -> Self {
+        Self {
+            restore_key: Some(key),
+            ..Self::new(path)
+        }
     }
 
     pub(crate) fn import_policy(&self) -> ArchiveImportPolicy {
@@ -1939,7 +1952,10 @@ pub struct SnapshotOptions {}
 /// Options for exporting a box archive. The default exports disks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Request a full checkpoint including VM memory. Currently unsupported.
+    /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
+    ///
+    /// Targets the `native` engine on Linux x86_64 (KVM) without nested virtualization.
+    /// Remains fail-closed until native engine checkpoint wiring is enabled.
     pub include_memory: bool,
 }
 

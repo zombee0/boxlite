@@ -6,6 +6,7 @@ pub(crate) mod archive;
 mod attach;
 use crate::telemetry::usage::options as usage_options;
 pub(crate) mod box_impl;
+pub(crate) mod checkpoint;
 mod clone_export;
 pub(crate) mod config;
 pub mod copy;
@@ -86,6 +87,24 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Check host-only restore provenance against this exact native identity.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn matches_runner_restore(&self, key: &str) -> bool {
+        let Ok(local) = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+        else {
+            return false;
+        };
+        local
+            .runtime
+            .box_manager
+            .store()
+            .matches_restore(self.id(), key)
+            .unwrap_or(false)
+    }
+
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,
